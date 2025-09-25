@@ -49,6 +49,7 @@ Optimized files will appear in `Output/`.
 
 **Output formats:**
 ```bash
+python3 whatsapp_llm_optimizer.py --format compact # Ultra-compressed text (recommended)
 python3 whatsapp_llm_optimizer.py --format yaml    # YAML format
 python3 whatsapp_llm_optimizer.py --format json    # JSON format
 ```
@@ -83,10 +84,11 @@ python3 whatsapp_llm_optimizer.py path/to/chat.txt
 |--------|-------------|---------|
 | `input_file` | Specific file to process (optional) | Scans `Input/` directory |
 | `-o, --output` | Output directory | `./Output` |
-| `--format` | Output format: `text`, `yaml`, `json` | `text` |
+| `--format` | Output format: `text`, `compact`, `yaml`, `json` | `text` |
 | `--split-by` | Split by: `day`, `week`, `month`, `messages`, `tokens` | None |
 | `--max-messages` | Messages per file when splitting by messages | 1000 |
 | `--max-tokens` | Tokens per file when splitting by tokens | 4000 |
+| `--date-format` | Date interpretation: `auto`, `US` (M/DD/YY), `EU` (DD/MM/YY) | `auto` |
 | `--stats-only` | Show statistics without creating files | False |
 | `--keep-system` | Keep system messages (joins, leaves, etc.) | False |
 | `--no-name-compression` | Disable name mapping (Alice → A) | False |
@@ -97,18 +99,35 @@ python3 whatsapp_llm_optimizer.py path/to/chat.txt
 
 **Name compression:** `Alice Johnson` → `A` (with legend)
 **Date compression:** `2021-11-20 12:22:00` → `21-11-20 12:22`
+**Temporal grouping:** Groups messages by date and time blocks
 **System message removal:** Filters out join/leave notifications
 **Deduplication:** Removes consecutive identical messages
 
+**Compact format example:**
+```
+# A: Alice Johnson, B: Bob Smith
+
+[25-01-15]
+08:15 A: Good morning!
+      B: Morning! Ready for work?
+08:16 A: Always! Coffee first though
+```
+
 **Example results:**
-- Original: 2,847 tokens, 12,456 characters
-- Optimized: 1,623 tokens, 7,234 characters
-- **43% token reduction, 58% size compression**
+- Original: 791,675 tokens, 2,086,368 characters
+- Optimized (compact): 440,552 tokens, 1,421,492 characters
+- **44% token reduction, 68% size compression**
 
 ## Supported WhatsApp Formats
 
-The parser handles common WhatsApp export formats:
-- `DD/MM/YY, HH:MM AM/PM - Name: Message`
-- `DD/MM/YYYY, HH:MM - Name: Message`
-- `[DD/MM/YY, HH:MM:SS AM/PM] Name: Message`
+The parser handles common WhatsApp export formats and defaults to US date format:
+- `M/DD/YY, HH:MM AM/PM - Name: Message` (US format, default)
 - `MM/DD/YY, HH:MM AM/PM - Name: Message`
+- `DD/MM/YY, HH:MM AM/PM - Name: Message` (European format)
+- `M/DD/YY, HH:MM - Name: Message` (24-hour format)
+- `[M/DD/YY, HH:MM:SS AM/PM] Name: Message`
+
+**Date format handling:**
+- Automatically detects when day > 12 (unambiguous)
+- Defaults to US format (MM/DD/YY) for ambiguous cases
+- Use `--date-format EU` to force European interpretation

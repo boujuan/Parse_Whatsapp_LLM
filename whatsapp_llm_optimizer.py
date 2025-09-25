@@ -73,8 +73,9 @@ class WhatsAppParser:
         r'.*created group.*',
     ]
 
-    def __init__(self, encoding='utf-8'):
+    def __init__(self, encoding='utf-8', date_format='auto'):
         self.encoding = encoding
+        self.date_format = date_format  # 'auto', 'US' (MM/DD/YY), 'EU' (DD/MM/YY)
         self.compiled_patterns = [re.compile(pattern, re.IGNORECASE) for pattern in self.PATTERNS]
         self.system_patterns = [re.compile(pattern, re.IGNORECASE) for pattern in self.SYSTEM_PATTERNS]
 
@@ -161,21 +162,39 @@ class WhatsAppParser:
 
         if len(date_parts) == 3:
             # Determine if it's DD/MM/YY or MM/DD/YY
-            if int(date_parts[0]) > 12:  # DD/MM/YY
-                day, month, year = date_parts
-            elif int(date_parts[1]) > 12:  # MM/DD/YY
-                month, day, year = date_parts
-            else:  # Ambiguous, assume DD/MM/YY
-                day, month, year = date_parts
+            part1, part2, year_part = date_parts
+            part1_int, part2_int = int(part1), int(part2)
+
+            if self.date_format == 'EU':  # Force European DD/MM/YY
+                day, month = part1_int, part2_int
+            elif self.date_format == 'US':  # Force US MM/DD/YY
+                month, day = part1_int, part2_int
+            else:  # Auto-detect
+                if part1_int > 12:  # Must be DD/MM/YY (day > 12)
+                    day, month = part1_int, part2_int
+                elif part2_int > 12:  # Must be MM/DD/YY (day > 12)
+                    month, day = part1_int, part2_int
+                else:  # Ambiguous case - DEFAULT TO US FORMAT (MM/DD/YY)
+                    month, day = part1_int, part2_int
 
             # Handle 2-digit years
-            year = int(year)
+            year = int(year_part)
             if year < 50:
                 year += 2000
             elif year < 100:
                 year += 1900
 
-            day, month = int(day), int(month)
+            # Validate date parts
+            if month < 1 or month > 12:
+                # If month is invalid, try swapping
+                if day >= 1 and day <= 12:
+                    month, day = day, month
+                else:
+                    raise ValueError(f"Invalid month: {month}")
+
+            if day < 1 or day > 31:
+                raise ValueError(f"Invalid day: {day}")
+
         else:
             raise ValueError(f"Invalid date format: {date_str}")
 
@@ -280,28 +299,70 @@ class LLMOptimizer:
 
         return '\n'.join(lines)
 
-    def format_yaml(self, messages: List[Message], name_mapping: Dict[str, str]) -> str:
-        """Format messages as YAML for maximum compression."""
-        data = {
-            'meta': {
-                'participants': {v: k for k, v in name_mapping.items()},
-                'message_count': len(messages),
-                'date_range': {
-                    'start': min(m.timestamp for m in messages).isoformat(),
-                    'end': max(m.timestamp for m in messages).isoformat()
-                }
-            },
-            'messages': []
-        }
+    def format_ultra_compact_text(self, messages: List[Message], name_mapping: Dict[str, str]) -> str:
+        """Format messages in ultra-compact text format with temporal grouping."""
+        lines = []
+
+        # Add name mapping legend
+        if name_mapping:
+            legend = ", ".join([f"{compressed}: {original}" for original, compressed in name_mapping.items()])
+            lines.append(f"# {legend}")
+            lines.append("")
+
+        # Group messages by date and time blocks
+        current_date = None
+        current_hour_min = None
 
         for message in messages:
-            data['messages'].append({
-                't': message.timestamp.isoformat(),
-                's': message.sender,
-                'c': message.content
-            })
+            msg_date = message.timestamp.strftime("%y-%m-%d")
+            msg_hour_min = message.timestamp.strftime("%H:%M")
+
+            # New date block
+            if msg_date != current_date:
+                if current_date is not None:  # Not the first date
+                    lines.append("")
+                lines.append(f"[{msg_date}]")
+                current_date = msg_date
+                current_hour_min = None
+
+            # New time or first message of date
+            if msg_hour_min != current_hour_min:
+                current_hour_min = msg_hour_min
+                lines.append(f"{msg_hour_min} {message.sender}: {message.content}")
+            else:
+                # Same minute - just add sender and content
+                lines.append(f"     {message.sender}: {message.content}")
+
+        return '\n'.join(lines)
+
+    def format_compact_yaml(self, messages: List[Message], name_mapping: Dict[str, str]) -> str:
+        """Format messages as truly compressed YAML with temporal grouping."""
+        # Group by date for better compression
+        date_groups = {}
+
+        for message in messages:
+            date_key = message.timestamp.strftime("%y-%m-%d")
+            if date_key not in date_groups:
+                date_groups[date_key] = {}
+
+            time_key = message.timestamp.strftime("%H:%M")
+            if time_key not in date_groups[date_key]:
+                date_groups[date_key][time_key] = []
+
+            date_groups[date_key][time_key].append(f"{message.sender}: {message.content}")
+
+        # Build final structure
+        data = {}
+        if name_mapping:
+            data['participants'] = {v: k for k, v in name_mapping.items()}
+
+        data.update(date_groups)
 
         return yaml.dump(data, default_flow_style=False, allow_unicode=True)
+
+    def format_yaml(self, messages: List[Message], name_mapping: Dict[str, str]) -> str:
+        """Format messages as YAML - now using compact version."""
+        return self.format_compact_yaml(messages, name_mapping)
 
     def get_optimization_stats(self, original_text: str, optimized_text: str) -> OptimizationStats:
         """Calculate optimization statistics."""
@@ -388,7 +449,7 @@ class ChatSplitter:
 def process_single_file(input_path: str, output_dir: str, args) -> None:
     """Process a single WhatsApp chat file."""
     # Initialize components
-    whatsapp_parser = WhatsAppParser()
+    whatsapp_parser = WhatsAppParser(date_format=args.date_format)
     optimizer = LLMOptimizer()
     splitter = ChatSplitter(optimizer)
 
@@ -418,6 +479,8 @@ def process_single_file(input_path: str, output_dir: str, args) -> None:
     # Format optimized content
     if args.format == 'yaml':
         optimized_content = optimizer.format_yaml(optimized_messages, name_mapping)
+    elif args.format == 'compact':
+        optimized_content = optimizer.format_ultra_compact_text(optimized_messages, name_mapping)
     elif args.format == 'json':
         data = {
             'participants': {v: k for k, v in name_mapping.items()},
@@ -459,6 +522,9 @@ def process_single_file(input_path: str, output_dir: str, args) -> None:
             if args.format == 'yaml':
                 content = optimizer.format_yaml(chunk_messages, name_mapping)
                 ext = 'yaml'
+            elif args.format == 'compact':
+                content = optimizer.format_ultra_compact_text(chunk_messages, name_mapping)
+                ext = 'txt'
             elif args.format == 'json':
                 data = {
                     'participants': {v: k for k, v in name_mapping.items()},
@@ -494,6 +560,9 @@ def process_single_file(input_path: str, output_dir: str, args) -> None:
             if args.format == 'yaml':
                 content = optimizer.format_yaml(chunk, name_mapping)
                 ext = 'yaml'
+            elif args.format == 'compact':
+                content = optimizer.format_ultra_compact_text(chunk, name_mapping)
+                ext = 'txt'
             elif args.format == 'json':
                 data = {
                     'participants': {v: k for k, v in name_mapping.items()},
@@ -529,6 +598,9 @@ def process_single_file(input_path: str, output_dir: str, args) -> None:
             if args.format == 'yaml':
                 content = optimizer.format_yaml(chunk, name_mapping)
                 ext = 'yaml'
+            elif args.format == 'compact':
+                content = optimizer.format_ultra_compact_text(chunk, name_mapping)
+                ext = 'txt'
             elif args.format == 'json':
                 data = {
                     'participants': {v: k for k, v in name_mapping.items()},
@@ -575,8 +647,8 @@ def main():
     parser.add_argument('input_file', nargs='?', help='Input WhatsApp chat export file (optional if using Input/ directory)')
     parser.add_argument('-o', '--output', help='Output directory (default: ./Output)')
     parser.add_argument('--input-dir', default='./Input', help='Input directory to scan for chat files (default: ./Input)')
-    parser.add_argument('--format', choices=['text', 'yaml', 'json'], default='text',
-                       help='Output format')
+    parser.add_argument('--format', choices=['text', 'yaml', 'json', 'compact'], default='text',
+                       help='Output format (compact = ultra-compressed text)')
     parser.add_argument('--split-by', choices=['day', 'week', 'month', 'messages', 'tokens'],
                        help='Split output files by criteria')
     parser.add_argument('--max-messages', type=int, default=1000,
@@ -593,6 +665,8 @@ def main():
                        help='Disable date compression')
     parser.add_argument('--stats-only', action='store_true',
                        help='Only show optimization statistics')
+    parser.add_argument('--date-format', choices=['auto', 'US', 'EU'], default='auto',
+                       help='Date format interpretation: auto (detect), US (MM/DD/YY), EU (DD/MM/YY)')
 
     args = parser.parse_args()
 
