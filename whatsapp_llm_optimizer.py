@@ -364,6 +364,8 @@ class LLMOptimizer:
         """Format messages as YAML - now using compact version."""
         return self.format_compact_yaml(messages, name_mapping)
 
+
+
     def get_optimization_stats(self, original_text: str, optimized_text: str) -> OptimizationStats:
         """Calculate optimization statistics."""
         original_tokens = self.count_tokens(original_text)
@@ -788,8 +790,11 @@ def main():
     parser.add_argument('--input-dir', default='./Input', help='Input directory to scan for chat files (default: ./Input)')
     parser.add_argument('--format', choices=['text', 'yaml', 'json', 'compact', 'wxextract'],
                        default='text',
-                       help='Output format. "wxextract" emits a JSON file compatible with '
-                            'the wxextract Conversation Report tool (one file per contact).')
+                       help='Output format. "compact" = ultra-compressed text for LLM context. '
+                            '"wxextract" emits a JSON file compatible with the wxextract '
+                            'Conversation Report tool. For TXT-B / pseudo-XML / Markdown with '
+                            'monthly chunking and the same renderers as the WeChat side, run '
+                            'the wxextract JSON through `wxextract render --whatsapp-json`.')
     parser.add_argument('--me', default=None, metavar='NAME',
                        help='Name of the "me" sender. Required for --format wxextract. '
                             'If omitted with wxextract format, auto-derives from the input '
