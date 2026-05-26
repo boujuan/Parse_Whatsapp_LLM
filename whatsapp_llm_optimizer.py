@@ -385,6 +385,126 @@ class LLMOptimizer:
         )
 
 
+_WXEXTRACT_SCHEMA = "wxextract-whatsapp/1"
+_WXEXTRACT_TYPE_TEXT = 1
+_WXEXTRACT_TYPE_MEDIA = 1001         # generic media (WhatsApp can't disambiguate)
+_WXEXTRACT_TYPE_SYSTEM = 10000
+_WXEXTRACT_EDIT_SUFFIX = " <This message was edited>"
+_WXEXTRACT_DELETE_MARKERS = (
+    "You deleted this message",
+    "This message was deleted",
+)
+
+
+def _slug(name: str) -> str:
+    keep = "".join(c.lower() if c.isalnum() else "_" for c in name)
+    return keep.strip("_") or "contact"
+
+
+def format_wxextract_json(messages: List[Message], input_path: str,
+                          me_name: Optional[str] = None) -> str:
+    """Emit a wxextract-compatible JSON document for one WhatsApp contact.
+
+    The schema is `wxextract-whatsapp/1`; wxextract's whatsapp loader
+    validates against this string before ingesting.
+    """
+    # Drop deleted messages (matches wxextract's skip_recalls semantics)
+    msgs = [m for m in messages
+            if not any(d in m.content for d in _WXEXTRACT_DELETE_MARKERS)]
+
+    # Determine the "other" party. Filter out system entries first so
+    # automated "Meta AI is an optional service" lines don't get
+    # classified as a sender.
+    real_senders = sorted({m.sender for m in msgs if not m.is_system})
+    if len(real_senders) == 0:
+        raise ValueError("No real senders found in chat — nothing to emit.")
+    if len(real_senders) > 2:
+        raise ValueError(
+            f"Found {len(real_senders)} senders: {real_senders}. "
+            "wxextract integration only supports 1-on-1 chats today.")
+
+    # Auto-derive `me` from filename when not provided
+    if me_name is None:
+        stem = Path(input_path).stem
+        # patterns: "WhatsApp Chat with X" / "WhatsApp Chat - X" / "Chat with X"
+        other_guess = re.sub(r'^(WhatsApp\s+)?Chat\s+(with\s+|-\s*)', '',
+                             stem, flags=re.IGNORECASE).strip()
+        candidates = [s for s in real_senders if s != other_guess]
+        if not candidates:
+            raise ValueError(
+                f"Could not auto-detect --me from filename {stem!r}. "
+                f"Senders: {real_senders}. Pass --me NAME explicitly.")
+        me_name = candidates[0]
+
+    if me_name not in real_senders:
+        # Try a forgiving match (case-insensitive, substring)
+        loose = [s for s in real_senders if me_name.lower() in s.lower()
+                 or s.lower() in me_name.lower()]
+        if len(loose) == 1:
+            me_name = loose[0]
+        else:
+            raise ValueError(
+                f"--me {me_name!r} not found among senders {real_senders}.")
+
+    other_name = next(s for s in real_senders if s != me_name)
+    contact_username = f"{_slug(other_name)}@whatsapp"
+    contact_alias = _slug(other_name) + "_whatsapp"
+
+    out_messages = []
+    local_id = 0
+    for m in msgs:
+        if m.is_system:
+            continue   # filter system entirely (like remove_system default)
+        local_id += 1
+
+        content = m.content
+        if content.endswith(_WXEXTRACT_EDIT_SUFFIX):
+            content = content[: -len(_WXEXTRACT_EDIT_SUFFIX)].rstrip()
+
+        if content == "<Media omitted>":
+            msg_type = _WXEXTRACT_TYPE_MEDIA
+            content = ""
+        else:
+            msg_type = _WXEXTRACT_TYPE_TEXT
+
+        out_messages.append({
+            "local_id": local_id,
+            "server_id": 0,
+            "create_time": int(m.timestamp.timestamp()),
+            "sender_username": m.sender,
+            "is_me": m.sender == me_name,
+            "type": msg_type,
+            "sub_type": 0,
+            "content": content,
+            "source": "whatsapp",
+            "raw_local_type": msg_type,
+            "status": 3,
+        })
+
+    doc = {
+        "schema": _WXEXTRACT_SCHEMA,
+        "source": "whatsapp",
+        "input_file": Path(input_path).name,
+        "contact": {
+            "username": contact_username,
+            "alias": contact_alias,
+            "nick_name": other_name,
+            "remark": "",
+            "display_name": other_name,
+            "local_type": 1,
+            "source": "whatsapp",
+            "message_count": len(out_messages),
+            "first_message_ts": (out_messages[0]["create_time"]
+                                 if out_messages else 0),
+            "last_message_ts": (out_messages[-1]["create_time"]
+                                if out_messages else 0),
+        },
+        "my_label": me_name,
+        "messages": out_messages,
+    }
+    return json.dumps(doc, ensure_ascii=False, indent=2)
+
+
 class ChatSplitter:
     """Splits chat messages into smaller chunks based on various criteria."""
 
@@ -459,6 +579,25 @@ def process_single_file(input_path: str, output_dir: str, args) -> None:
 
     if not messages:
         print("No messages found in the file.")
+        return
+
+    # wxextract format short-circuits — it needs raw (non-name-compressed)
+    # messages and does its own filtering. One JSON document per input file.
+    if args.format == 'wxextract':
+        try:
+            doc = format_wxextract_json(messages, input_path,
+                                        me_name=args.me)
+        except ValueError as e:
+            print(f"Error: {e}")
+            sys.exit(2)
+        base = Path(input_path).stem
+        slug = re.sub(r'[^A-Za-z0-9_-]+', '_', base).strip('_').lower()
+        out_path = Path(output_dir) / f"{slug}.wxextract.json"
+        out_path.write_text(doc, encoding='utf-8')
+        # Quick summary
+        n = doc.count('"local_id":')
+        size_kb = len(doc) / 1024
+        print(f"  Wrote {n:,} messages → {out_path} ({size_kb:,.1f} KB)")
         return
 
     # Create original text for comparison
@@ -647,8 +786,14 @@ def main():
     parser.add_argument('input_file', nargs='?', help='Input WhatsApp chat export file (optional if using Input/ directory)')
     parser.add_argument('-o', '--output', help='Output directory (default: ./Output)')
     parser.add_argument('--input-dir', default='./Input', help='Input directory to scan for chat files (default: ./Input)')
-    parser.add_argument('--format', choices=['text', 'yaml', 'json', 'compact'], default='text',
-                       help='Output format (compact = ultra-compressed text)')
+    parser.add_argument('--format', choices=['text', 'yaml', 'json', 'compact', 'wxextract'],
+                       default='text',
+                       help='Output format. "wxextract" emits a JSON file compatible with '
+                            'the wxextract Conversation Report tool (one file per contact).')
+    parser.add_argument('--me', default=None, metavar='NAME',
+                       help='Name of the "me" sender. Required for --format wxextract. '
+                            'If omitted with wxextract format, auto-derives from the input '
+                            'filename pattern "WhatsApp Chat with X.txt" (X is the other party).')
     parser.add_argument('--split-by', choices=['day', 'week', 'month', 'messages', 'tokens'],
                        help='Split output files by criteria')
     parser.add_argument('--max-messages', type=int, default=1000,
